@@ -68,6 +68,7 @@ class LoraFile:
         self.convention = "unknown"
         self.unparsed: list[str] = []
         self.folded = 0                                  # MOSS-Image layers whose q/k/v parts were folded
+        self.rejoined = 0                                # MOSS-Image LoKr layers whose q/k/v alphas went back to qkv
         self._parse()
 
     def close(self):
@@ -103,6 +104,8 @@ class LoraFile:
                 except (TypeError, ValueError):
                     meta_alpha = None
                 break
+
+        self._rejoin_qkv_alpha(grouped)
 
         conv_votes: dict[str, int] = {}
         for name, roles in grouped.items():
@@ -150,6 +153,28 @@ class LoraFile:
             self.modules[c] = m
         self.convention = max(conv_votes, key=conv_votes.get) if conv_votes else "unknown"
         self._fold_qkv()
+
+    def _rejoin_qkv_alpha(self, grouped: dict):
+        """ai-toolkit's MOSS-Image save hook splits the fused qkv into q/k/v for a LoRA, and its alpha rule fires
+        for a LoKr too: proj.qkv.lokr_w1/w2 stay fused while the alpha is written as proj.q/k/v.alpha, with no
+        weights of their own. Give it back to qkv (a decomposed LoKr needs it for its scale). Alphas that differ
+        are left alone and reported as not recognized."""
+        lone: dict[str, list] = {}                       # fused qkv name -> its alpha only q/k/v names
+        for name, roles in grouped.items():
+            mm = RE_MOSS_SPLIT_QKV.match(name)
+            if mm is not None and set(roles) == {"alpha"}:
+                lone.setdefault(mm.group(1) + mm.group(2) + "qkv", []).append(name)
+        for fused, names in lone.items():
+            roles = grouped.get(fused)
+            if roles is None or not ("w1" in roles or "w1a" in roles):
+                continue
+            if "alpha" not in roles:
+                if len({self.reader.read(grouped[n]["alpha"]).float().item() for n in names}) != 1:
+                    continue
+                roles["alpha"] = grouped[names[0]]["alpha"]
+            for n in names:
+                del grouped[n]
+            self.rejoined += 1
 
     def _fold_qkv(self):
         """MOSS-Image: separate proj.q, proj.k, proj.v LoRA modules of one layer become one proj.qkv module, the
@@ -223,7 +248,8 @@ class LoraFile:
         ranks = self.ranks()
         alphas = sorted({round(m.scale, 4) for m in self.modules.values()})
         return (f"{self.convention}, {len(self.modules)} modules {kc}, rank {ranks[:4]}, "
-                f"applied scale {alphas[:4]}" + (f", q/k/v folded into qkv in {self.folded} layers" if self.folded else ""))
+                f"applied scale {alphas[:4]}" + (f", q/k/v folded into qkv in {self.folded} layers" if self.folded else "")
+                + (f", q/k/v alpha read as qkv alpha in {self.rejoined} layers" if self.rejoined else ""))
 
     # ------------------------------------------------------------------ tensors
     def _t(self, key: str, device) -> torch.Tensor:
